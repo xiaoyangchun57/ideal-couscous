@@ -3057,6 +3057,189 @@ def _latest_raw_prune_checkpoint(
     return None
 
 
+def _hourly_covered_raw_payloads(connection: sqlite3.Connection, raw_ids: list[int]) -> set[int]:
+    """Retire payloads only; business identities and measurement rows remain intact.
+
+    Inspect protection tables once per bounded batch, not once per raw frame.
+    A bounded endpoint index window must prove 200 newer HJ212 evidence records;
+    insufficient proof retains the payload without expanding the scan.
+    """
+    result: set[int] = set()
+    for ids in _batches(raw_ids):
+        eligible: set[int] = set()
+        marks = ','.join('?' * len(ids))
+        raws = connection.execute(
+            f"""SELECT raw.id,raw.endpoint_id,protocol.protocol_family
+                FROM ingest_raw_frames raw
+                JOIN ingest_frame_protocols protocol ON protocol.raw_frame_id=raw.id
+                WHERE raw.id IN ({marks}) AND raw.endpoint_id IS NOT NULL
+                  AND raw.authentication_status='authenticated' AND raw.crc_status='valid'
+                  AND raw.disposition='accepted' AND raw.persistence_state='persisted'
+                  AND length(raw.raw_frame)>0""", ids,
+        ).fetchall()
+        blocked: set[int] = set()
+        for table in ('ingest_errors', 'monitoring_quality_issues', 'monitoring_normalization_retries'):
+            blocked.update(int(row[0]) for row in connection.execute(
+                f'SELECT raw_frame_id FROM {table} WHERE raw_frame_id IN ({marks})', ids))
+        blocked.update(int(row[0]) for row in connection.execute(
+            f"""SELECT raw_frame_id FROM ingest_parse_attempts
+                WHERE raw_frame_id IN ({marks}) AND parse_status!='parsed_header'""", ids))
+        batches = connection.execute(
+            f"""SELECT id,raw_frame_id,endpoint_id,business_site_id,observed_at,received_at,
+                       batch_status,projection_state,is_current
+                FROM observation_batches WHERE raw_frame_id IN ({marks})""", ids,
+        ).fetchall()
+        if not batches:
+            continue
+        batch_to_raw = {int(row[0]): int(row[1]) for row in batches}
+        batch_ids = list(batch_to_raw)
+        batch_marks = ','.join('?' * len(batch_ids))
+        for query in (
+            f'SELECT observation_batch_id FROM monitoring_quality_issues WHERE observation_batch_id IN ({batch_marks})',
+            f"""SELECT observation_batch_id FROM monitoring_status_events
+                WHERE observation_batch_id IN ({batch_marks})
+                  AND NOT (event_axis='communication' AND event_type='frame_received'
+                           AND source='device_reported')""",
+        ):
+            blocked.update(batch_to_raw[int(row[0])] for row in connection.execute(query, batch_ids))
+        # Traverse values -> business by their existing unique indexes, rather than
+        # probing the unindexed business.observation_batch_id once for every raw.
+        for table, column in (
+            ('data_reviews', 'monitoring_business_observation_id'),
+            ('monitoring_alert_observation_events', 'observation_id'),
+        ):
+            if not _table_exists(connection, table):
+                continue
+            columns = {str(row[1]) for row in connection.execute(f'PRAGMA table_info({table})')}
+            if column not in columns:
+                continue
+            blocked.update(batch_to_raw[int(row[0])] for row in connection.execute(
+                f"""SELECT value.observation_batch_id FROM observation_values value
+                    JOIN monitoring_business_observations business ON business.source_observation_value_id=value.id
+                    JOIN {table} evidence ON evidence.{column}=business.id
+                    WHERE value.observation_batch_id IN ({batch_marks})""", batch_ids))
+        values_by_batch: dict[int, list] = {}
+        for row in connection.execute(
+            f"""SELECT observation_batch_id,protocol_code,business_metric,instrument_asset_code,
+                       standard_unit,quality,is_published,is_current,standard_value
+                FROM observation_values WHERE observation_batch_id IN ({batch_marks})""", batch_ids):
+            values_by_batch.setdefault(int(row[0]), []).append(row)
+        evidence_floors: dict[int, int | None] = {}
+        raw_endpoints = {int(row[0]): int(row[1]) for row in raws}
+        for raw in raws:
+            raw_id, endpoint_id, family = int(raw[0]), int(raw[1]), raw[2]
+            if raw_id in blocked or family not in ('hj212', 'sl651'):
+                continue
+            if family == 'hj212':
+                if endpoint_id not in evidence_floors:
+                    witnesses = [int(row[0]) for row in connection.execute(
+                        """SELECT recent.id FROM (
+                             SELECT id FROM ingest_raw_frames
+                             INDEXED BY idx_ingest_raw_authenticated_endpoint_received
+                             WHERE endpoint_id=? AND authentication_status='authenticated'
+                             ORDER BY received_at DESC,id LIMIT ?
+                           ) recent
+                           JOIN ingest_raw_frames raw ON raw.id=recent.id
+                           JOIN ingest_frame_protocols protocol ON protocol.raw_frame_id=recent.id
+                           LEFT JOIN monitoring_archive_evidence_refs evidence
+                             ON evidence.source_raw_frame_id=recent.id
+                           WHERE protocol.protocol_family='hj212'
+                             AND (length(raw.raw_frame)>0 OR evidence.id IS NOT NULL)""",
+                        (endpoint_id, RAW_PRUNE_SCAN_LIMIT),
+                    )]
+                    witnesses.sort(reverse=True)
+                    evidence_floors[endpoint_id] = witnesses[199] if len(witnesses) >= 200 else None
+                floor = evidence_floors[endpoint_id]
+                if floor is None or raw_id >= floor:
+                    continue
+            eligible.add(raw_id)
+        covered: set[int] = set()
+        for batch in batches:
+            batch_id, raw_id, endpoint_id, site_id, observed_at, received_at = batch[:6]
+            if raw_id not in eligible:
+                continue
+            values = values_by_batch.get(int(batch_id), [])
+            if (batch[6] != 'accepted' or batch[7] != 'completed' or not batch[8]
+                    or endpoint_id != raw_endpoints[raw_id] or not values):
+                eligible.discard(raw_id)
+                continue
+            try:
+                observed = datetime.fromisoformat(observed_at)
+                received = datetime.fromisoformat(received_at)
+                if observed.tzinfo is None or received.tzinfo is None:
+                    raise ValueError('source timestamps must carry a timezone')
+                hour = observed.astimezone(timezone(timedelta(hours=8))).replace(
+                    minute=0, second=0, microsecond=0).isoformat()
+                for value in values:
+                    _, code, metric, instrument, unit, quality, published, current, measurement = value
+                    if quality != 'valid' or not published or not current or not metric or not unit:
+                        raise ValueError('not a published valid measurement')
+                    hourly = connection.execute(
+                        """SELECT observed_at,received_at,standard_value FROM monitoring_hourly_last_values
+                           WHERE endpoint_id=? AND business_site_id=? AND protocol_code=?
+                             AND business_metric=? AND instrument_asset_code=? AND standard_unit=?
+                             AND sample_hour=? AND quality='valid'""",
+                        (endpoint_id, site_id, code, metric, instrument or '', unit, hour),
+                    ).fetchone()
+                    if hourly is None:
+                        raise ValueError('hourly result missing')
+                    hourly_order = (datetime.fromisoformat(hourly[0]), datetime.fromisoformat(hourly[1]))
+                    source_order = (observed, received)
+                    if hourly_order < source_order or (hourly_order == source_order and hourly[2] != measurement):
+                        raise ValueError('hourly result does not cover source')
+                covered.add(raw_id)
+            except (TypeError, ValueError):
+                eligible.discard(raw_id)
+        result.update(eligible & covered)
+    return result
+
+
+def _clear_hourly_payloads(connection: sqlite3.Connection, raw_ids: list[int]) -> int:
+    """Caller holds the write transaction; revalidate before removing payloads."""
+    eligible = _hourly_covered_raw_payloads(connection, raw_ids)
+    for batch in _batches(sorted(eligible)):
+        marks = ','.join('?' * len(batch))
+        connection.execute(f'DELETE FROM ingest_parse_attempts WHERE raw_frame_id IN ({marks})', batch)
+        connection.execute(f'DELETE FROM ingest_frame_protocols WHERE raw_frame_id IN ({marks})', batch)
+        connection.execute(f"UPDATE ingest_raw_frames SET raw_frame=X'' WHERE id IN ({marks})", batch)
+    return len(eligible)
+
+
+def _retire_hourly_payload_window(
+    database: Path, *, batch_limit: int, deadline: float | None,
+) -> int:
+    """Preclean the existing raw-prune window before legacy archival.
+
+    No separate cursor: the later raw-prune stage advances the existing checkpoint.
+    If an intervening stage fails, this idempotent stage revisits the same window.
+    """
+    with closing(sqlite3.connect(str(database), timeout=10, isolation_level=None)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute('PRAGMA foreign_keys=ON')
+        with _statement_deadline(connection, deadline, 'hourly_payload_read'):
+            checkpoint = _latest_raw_prune_checkpoint(connection)
+            cursor = int(checkpoint['cursor']) if checkpoint else 0
+            upper = int(checkpoint['upper_raw_id']) if checkpoint else int(connection.execute(
+                'SELECT COALESCE(MAX(id),0) FROM ingest_raw_frames').fetchone()[0])
+            raw_ids = [int(row[0]) for row in connection.execute(
+                'SELECT id FROM ingest_raw_frames WHERE id>? AND id<=? ORDER BY id LIMIT ?',
+                (cursor, upper, min(batch_limit, RAW_PRUNE_SCAN_LIMIT)),
+            )]
+            candidates = sorted(_hourly_covered_raw_payloads(connection, raw_ids))
+        if not candidates:
+            return 0
+        try:
+            _begin_immediate_with_deadline(connection, deadline, 'hourly_payload_write_lock')
+            with _statement_deadline(connection, deadline, 'hourly_payload_write'):
+                count = _clear_hourly_payloads(connection, candidates)
+                connection.commit()
+            return count
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+
+
 def _delete_unprotected_raw_batch(
     database: Path, cutoff: str, *, now: str, batch_limit: int,
     deadline: float | None = None, scan_limit: int = RAW_PRUNE_SCAN_LIMIT,
@@ -3429,7 +3612,7 @@ def maintain_retention(
     database: Path, policy: StoragePolicy, *, now: datetime | None = None, batch_limit: int = 1000,
     mirror_storage_dir: Path | None = None, time_budget_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Archive first, then prune bounded hot detail and unreferenced process rows."""
+    """Retire hourly-covered payloads, then maintain remaining evidence and detail."""
     if batch_limit <= 0:
         raise RetentionError("retention batch limit must be positive")
     if time_budget_seconds is not None and time_budget_seconds <= 0:
@@ -3466,6 +3649,17 @@ def maintain_retention(
     retained_raw = 0
     raw_prune_checkpoint = None
     raw_checkpoint_run_id = 0
+    retired_raw_payloads = 0
+    hourly_window_completed = True
+
+    if can_continue():
+        try:
+            retired_raw_payloads = _retire_hourly_payload_window(
+                database, batch_limit=batch_limit, deadline=deadline)
+        except _StatementDeadlineExceeded as exc:
+            # Do not advance the shared cursor past an unexamined payload window.
+            hourly_window_completed = False
+            partial_reasons.append(str(exc))
 
     # The legacy whole-raw archive is retained as an explicit offline tool. A bounded
     # periodic run must not enter that uninterruptible path before useful cleanup.
@@ -3559,13 +3753,14 @@ def maintain_retention(
                 summary_count = count
             if count >= batch_limit:
                 partial_reasons.append(reason)
-    if can_continue():
+    if can_continue() and hourly_window_completed:
         try:
             (deleted_raw, retained_raw, raw_prune_checkpoint,
              raw_checkpoint_run_id) = _delete_unprotected_raw_batch(
                 database, raw_cutoff,
                 now=now.astimezone(timezone.utc).replace(microsecond=0).isoformat(),
-                batch_limit=batch_limit, deadline=deadline)
+                batch_limit=batch_limit, deadline=deadline,
+                scan_limit=min(batch_limit, RAW_PRUNE_SCAN_LIMIT))
             if raw_prune_checkpoint["stop_reason"] != "upper_bound_reached":
                 partial_reasons.append("raw_prune_window_incomplete")
         except _StatementDeadlineExceeded as exc:
@@ -3680,6 +3875,7 @@ def maintain_retention(
         "deleted_diagnostic_samples": diagnostic_samples_deleted,
         "deleted_diagnostic_summaries": diagnostic_summaries_deleted,
         "deleted_raw_frames": deleted_raw,
+        "retired_raw_payloads": retired_raw_payloads,
         "retained_protected_frames": retained_raw,
         "raw_prune_checkpoint": raw_prune_checkpoint,
         "overdue_archive_parts": overdue_archive_parts,
@@ -3756,7 +3952,7 @@ def run_periodic_maintenance(
         "archived_errors", "archived_error_summaries", "deleted_recent_receipts",
         "deleted_receipt_summaries", "deleted_slot_summaries",
         "deleted_diagnostic_samples", "deleted_diagnostic_summaries",
-        "deleted_raw_frames",
+        "deleted_raw_frames", "retired_raw_payloads",
         "retained_protected_frames", "retired_raw_archive_parts",
         "retired_detail_archive_parts", "mirror_parts_processed",
     )

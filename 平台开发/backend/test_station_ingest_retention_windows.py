@@ -142,6 +142,199 @@ class StationIngestRetentionWindowsTest(unittest.TestCase):
         return (b"##" + f"{len(body):04d}".encode("ascii") + body
                 + hj212_crc(body).encode("ascii") + b"\r\n")
 
+
+    def _received_hourly_payload_fixture(self):
+        from sl651_server import IngestionStorage, credential_hmac
+        from hj212_parser import parse_hj212_frame
+        from station_monitoring import normalize_raw_frame
+
+        self._configure_hj212_ph()
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute('UPDATE trusted_endpoints SET credential_hmac=? WHERE id=?',
+                       (credential_hmac(b'testpw', 'isolated'), self.endpoint_id))
+            db.execute("""INSERT INTO monitoring_business_schedules(
+                endpoint_id,protocol_code,timezone,interval_seconds,anchor_local_time,
+                tolerance_seconds,result_delay_seconds,effective_from)
+                VALUES (?,NULL,'Asia/Shanghai',14400,'00:00:00',0,7200,'2020-01-01T00:00:00+00:00')""",
+                (self.endpoint_id,))
+            db.execute('CREATE TABLE data_reviews (id INTEGER PRIMARY KEY, monitoring_business_observation_id INTEGER)')
+            db.execute('CREATE INDEX fixture_review_observation ON data_reviews(monitoring_business_observation_id)')
+            db.execute('CREATE TABLE monitoring_alert_observation_events (observation_id INTEGER PRIMARY KEY)')
+            db.commit()
+        storage = IngestionStorage(self.database, 'isolated')
+        payload = self._hj212(qn='20261016160000001', data_time='20261016160000', command='2061')
+        frame = parse_hj212_frame(payload)
+        raw_id, duplicate = storage.persist_parsed(frame, storage.authenticate(frame), '2026-10-16T08:00:01+00:00')
+        self.assertFalse(duplicate)
+        self.assertEqual(normalize_raw_frame(self.database, raw_id), 'accepted')
+        # Real parseable evidence in the configuration reader's retained window.
+        with closing(sqlite3.connect(self.database)) as db:
+            for _ in range(200):
+                witness = db.execute("""INSERT INTO ingest_raw_frames(
+                    endpoint_id,station_code,received_at,frame_sha256,raw_frame,body_length,
+                    crc_status,authentication_status,disposition,persistence_state)
+                    VALUES (?,'RETENTION-MN','2026-10-16T09:00:00+00:00',?,?,?,
+                    'valid','authenticated','accepted','persisted')""",
+                    (self.endpoint_id, hashlib.sha256(payload).hexdigest(), payload, len(payload))).lastrowid
+                db.execute("INSERT INTO ingest_frame_protocols(raw_frame_id,protocol_family,parser_version) VALUES (?,'hj212','test')", (witness,))
+            business_id = db.execute('SELECT id FROM monitoring_business_observations').fetchone()[0]
+            db.commit()
+        return raw_id, business_id, storage, frame
+
+    def _hourly_payload_consumers(self):
+        from station_monitoring import latest_values, result_trend_page
+        from station_monitoring_api import _station_hj212_endpoint_evidence
+        # Import the actual statistics query without starting a background scheduler.
+        with mock.patch('apscheduler.schedulers.background.BackgroundScheduler.start'):
+            from app import _formal_business_observation_rows
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            start, end = '2026-10-16T00:00:00+00:00', '2026-10-17T00:00:00+00:00'
+            health_rows = _formal_business_observation_rows(
+                db, start, end, [1], time_basis='scheduled')
+            return {
+                'latest': latest_values(db, 1, at_time=self.now.isoformat()),
+                'trend': result_trend_page(db, 1, 'ph', start, end),
+                'statistics': _formal_business_observation_rows(db, start, end, [1]),
+                'health': health_rows,
+                'configuration': _station_hj212_endpoint_evidence(db, self.endpoint_id),
+                'hourly': [tuple(row) for row in db.execute('SELECT * FROM monitoring_hourly_last_values')],
+            }
+
+    def test_hourly_payload_public_entry_preserves_consumers_and_real_late_receipt(self):
+        from hj212_parser import parse_hj212_frame
+        from station_monitoring import normalize_raw_frame
+        raw_id, _, storage, frame = self._received_hourly_payload_fixture()
+        before = self._hourly_payload_consumers()
+        self.assertTrue(before['statistics'])
+        self.assertTrue(before['health'])
+        self.assertTrue(before['configuration']['has_four_hour_boundary_formal'])
+        result = maintain_retention(self.database, self.policy, now=self.now,
+                                    batch_limit=256, time_budget_seconds=10)
+        self.assertEqual(result['retired_raw_payloads'], 1)
+        self.assertEqual(result['archived_raw_frames'], 0)
+        self.assertEqual(self._hourly_payload_consumers(), before)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute('SELECT length(raw_frame) FROM ingest_raw_frames WHERE id=?', (raw_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM ingest_parse_attempts WHERE raw_frame_id=?', (raw_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        _, duplicate = storage.persist_parsed(frame, storage.authenticate(frame), '2026-10-16T10:00:00+00:00')
+        self.assertTrue(duplicate)
+        late = parse_hj212_frame(self._hj212(qn='20261016160000002', data_time='20261016160000', value='7.4', command='2061'))
+        late_id, duplicate = storage.persist_parsed(late, storage.authenticate(late), '2026-10-16T11:00:00+00:00')
+        self.assertFalse(duplicate)
+        self.assertEqual(normalize_raw_frame(self.database, late_id, retire_source=True), 'accepted')
+        after = self._hourly_payload_consumers()
+        self.assertEqual(after['latest'][-1]['standard_value'], 7.4)
+        self.assertEqual(after['trend'][0][0]['value'], 7.4)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_hourly_payload_rejects_evidence_consumers_and_incomplete_coverage(self):
+        raw_id, business_id, _, _ = self._received_hourly_payload_fixture()
+        changes = [
+            ('review', 'INSERT INTO data_reviews(monitoring_business_observation_id) VALUES (?)', (business_id,)),
+            ('alert', 'INSERT INTO monitoring_alert_observation_events VALUES (?)', (business_id,)),
+            ('missing hour', 'DELETE FROM monitoring_hourly_last_values', ()),
+            ('wrong unit', "UPDATE monitoring_hourly_last_values SET standard_unit='other'", ()),
+            ('wrong endpoint', 'UPDATE monitoring_hourly_last_values SET endpoint_id=999', ()),
+            ('wrong site', 'UPDATE monitoring_hourly_last_values SET business_site_id=999', ()),
+            ('wrong instrument', "UPDATE monitoring_hourly_last_values SET instrument_asset_code='other'", ()),
+            ('older hour', "UPDATE monitoring_hourly_last_values SET observed_at='2026-10-16T07:59:00+00:00'", ()),
+            ('conflicting value', 'UPDATE monitoring_hourly_last_values SET standard_value=99', ()),
+            ('suspect', "UPDATE observation_values SET quality='suspect'", ()),
+        ]
+        with closing(sqlite3.connect(self.database)) as db:
+            for label, sql, params in changes:
+                with self.subTest(label=label):
+                    db.execute('SAVEPOINT fixture_change')
+                    db.execute(sql, params)
+                    self.assertEqual(retention._hourly_covered_raw_payloads(db, [raw_id]), set())
+                    db.execute('ROLLBACK TO fixture_change')
+                    db.execute('RELEASE fixture_change')
+            self.assertEqual(retention._hourly_covered_raw_payloads(db, [raw_id]), {raw_id})
+
+    def test_hourly_payload_revalidates_new_review_inside_write(self):
+        raw_id, business_id, _, _ = self._received_hourly_payload_fixture()
+        original = retention._begin_immediate_with_deadline
+
+        def add_review(connection, deadline, stage):
+            original(connection, deadline, stage)
+            if stage == 'hourly_payload_write_lock':
+                connection.execute('INSERT INTO data_reviews(monitoring_business_observation_id) VALUES (?)', (business_id,))
+
+        with mock.patch.object(retention, '_begin_immediate_with_deadline', side_effect=add_review):
+            result = maintain_retention(self.database, self.policy, now=self.now, time_budget_seconds=10)
+        self.assertEqual(result['retired_raw_payloads'], 0)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertGreater(len(read_raw_evidence(db, raw_id)), 0)
+
+    def test_hourly_payload_deadline_rolls_back_and_shared_cursor_does_not_skip(self):
+        raw_id, _, _, _ = self._received_hourly_payload_fixture()
+        original = retention._clear_hourly_payloads
+
+        def fail_after_write(connection, ids):
+            original(connection, ids)
+            raise retention._StatementDeadlineExceeded('hourly_payload_write')
+
+        with mock.patch.object(retention, '_clear_hourly_payloads', side_effect=fail_after_write):
+            result = maintain_retention(self.database, self.policy, now=self.now, time_budget_seconds=10)
+        self.assertEqual(result['status'], 'partial')
+        self.assertIsNone(result['raw_prune_checkpoint'])
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertGreater(len(read_raw_evidence(db, raw_id)), 0)
+        resumed = maintain_retention(self.database, self.policy, now=self.now, time_budget_seconds=10)
+        self.assertEqual(resumed['retired_raw_payloads'], 1)
+        self.assertEqual(resumed['raw_prune_checkpoint']['stop_reason'], 'upper_bound_reached')
+
+    def test_hourly_payload_old_source_retires_before_legacy_archive(self):
+        raw_id, _, _, _ = self._received_hourly_payload_fixture()
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE ingest_raw_frames SET received_at='2026-10-01T08:00:00+00:00' WHERE id=?", (raw_id,))
+            db.commit()
+        with mock.patch.object(retention, 'archive_raw_day', side_effect=AssertionError('covered source must not need archive')):
+            result = maintain_retention(self.database, self.policy, now=self.now)
+        self.assertEqual(result['retired_raw_payloads'], 1)
+        self.assertEqual(result['archived_raw_frames'], 0)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute('SELECT length(raw_frame) FROM ingest_raw_frames WHERE id=?', (raw_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_hourly_payload_committed_cleanup_reenters_after_later_failure(self):
+        raw_id, _, _, _ = self._received_hourly_payload_fixture()
+        before = self._hourly_payload_consumers()
+        with mock.patch.object(retention, 'prune_ingest_error_samples', side_effect=sqlite3.OperationalError('injected later failure')):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'injected later failure'):
+                maintain_retention(self.database, self.policy, now=self.now, time_budget_seconds=10)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute('SELECT length(raw_frame) FROM ingest_raw_frames WHERE id=?', (raw_id,)).fetchone()[0], 0)
+            self.assertIsNone(retention._latest_raw_prune_checkpoint(db))
+        resumed = maintain_retention(self.database, self.policy, now=self.now, time_budget_seconds=10)
+        self.assertEqual(resumed['retired_raw_payloads'], 0)
+        self.assertEqual(resumed['raw_prune_checkpoint']['stop_reason'], 'upper_bound_reached')
+        self.assertEqual(self._hourly_payload_consumers(), before)
+
+    def test_hourly_payload_periodic_totals_and_subsequent_windows(self):
+        self._received_hourly_payload_fixture()
+        result = run_periodic_maintenance(self.database, self.policy,
+            lock_file=self.root / 'hourly.lock', now=self.now,
+            batch_limit=100, time_budget_seconds=10)
+        self.assertEqual(result['totals']['retired_raw_payloads'], 1)
+        self.assertEqual(result['status'], 'completed')
+        self.assertGreaterEqual(result['maintenance_batches'], 3)
+
+    def test_hourly_payload_window_uses_bounded_endpoint_search_without_archive_scan(self):
+        raw_id, _, _, _ = self._received_hourly_payload_fixture()
+        statements = []
+        with closing(sqlite3.connect(self.database)) as db:
+            db.set_trace_callback(statements.append)
+            self.assertEqual(retention._hourly_covered_raw_payloads(db, [raw_id]), {raw_id})
+            witness_query = next(sql for sql in statements if 'SELECT recent.id FROM' in sql)
+            plan = [row[3] for row in db.execute('EXPLAIN QUERY PLAN ' + witness_query)]
+            self.assertIn('LIMIT 256', witness_query)
+            self.assertTrue(any('idx_ingest_raw_authenticated_endpoint_received' in line for line in plan))
+            self.assertFalse(any('TEMP B-TREE' in line or 'SCAN evidence' in line for line in plan), plan)
+
     def test_published_observation_without_business_row_survives_retention(self):
         self._assert_observation_retention('valid')
 
