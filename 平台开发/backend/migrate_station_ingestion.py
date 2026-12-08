@@ -34,6 +34,7 @@ MIGRATIONS = (
     ("20261021_016_station_raw_value_text", Path(__file__).with_name("migrations") / "20261021_016_station_raw_value_text.sql"),
     ("20261103_017_station_retention_partial_status", Path(__file__).with_name("migrations") / "20261103_017_station_retention_partial_status.sql"),
     ("20261103_018_station_hourly_last_values", Path(__file__).with_name("migrations") / "20261103_018_station_hourly_last_values.sql"),
+    ("20261207_019_monitoring_issue_lookup", Path(__file__).with_name("migrations") / "20261207_019_monitoring_issue_lookup.sql"),
 )
 MONITORING_MIGRATION_VERSION = "20260909_002_station_monitoring_normalization"
 HJ212_MIGRATION_VERSION = "20260911_003_hj212_protocol"
@@ -52,11 +53,13 @@ STATION_FACTOR_DISPLAY_PRECISION_MIGRATION_VERSION = "20261020_015_station_facto
 STATION_RAW_VALUE_TEXT_MIGRATION_VERSION = "20261021_016_station_raw_value_text"
 STATION_RETENTION_PARTIAL_STATUS_MIGRATION_VERSION = "20261103_017_station_retention_partial_status"
 STATION_HOURLY_LAST_VALUES_MIGRATION_VERSION = "20261103_018_station_hourly_last_values"
+STATION_MONITORING_ISSUE_LOOKUP_MIGRATION_VERSION = "20261207_019_monitoring_issue_lookup"
 STATION_NON_RELATIONAL_INCREMENTAL_MIGRATIONS = frozenset({
     STATION_FACTOR_DISPLAY_PRECISION_MIGRATION_VERSION,
     STATION_RAW_VALUE_TEXT_MIGRATION_VERSION,
     STATION_RETENTION_PARTIAL_STATUS_MIGRATION_VERSION,
     STATION_HOURLY_LAST_VALUES_MIGRATION_VERSION,
+    STATION_MONITORING_ISSUE_LOOKUP_MIGRATION_VERSION,
 })
 STATION_INGEST_RETENTION_WINDOW_TABLES = frozenset({
     "station_ingest_current_state",

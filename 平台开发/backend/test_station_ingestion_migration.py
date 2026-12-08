@@ -645,6 +645,30 @@ class StationIngestionMigrationTest(unittest.TestCase):
         self.assertFalse(second_applied)
         self.assertIsNone(second_backup)
 
+    def test_existing_018_database_adds_partial_issue_indexes_once(self):
+        version = migration.STATION_MONITORING_ISSUE_LOOKUP_MIGRATION_VERSION
+        self._apply_until(self.database, version)
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("""INSERT INTO monitoring_quality_issues
+                (issue_type, object_summary, first_seen_at, last_seen_at, status)
+                VALUES ('test', 'keep', '2026-12-07', '2026-12-07', 'open')""")
+            connection.commit()
+            before = connection.execute("SELECT * FROM monitoring_quality_issues").fetchall()
+
+        applied, backup = migration.apply_migration(self.database, self.backups)
+        self.assertTrue(applied)
+        self.assertTrue(backup.is_file())
+        with closing(sqlite3.connect(self.database)) as connection:
+            indexes = {row[1]: row[4] for row in connection.execute(
+                "PRAGMA index_list(monitoring_quality_issues)")}
+            self.assertEqual(indexes["idx_quality_issues_raw_ref"], 1)
+            self.assertEqual(indexes["idx_quality_issues_open_id"], 1)
+            self.assertEqual(connection.execute(
+                "SELECT checksum FROM schema_migrations WHERE version=?", (version,)
+            ).fetchall(), [(migration.migration_checksum(version),)])
+            self.assertEqual(connection.execute("SELECT * FROM monitoring_quality_issues").fetchall(), before)
+        self.assertEqual(migration.apply_migration(self.database, self.backups), (False, None))
+
     def test_recorded_016_without_raw_value_text_column_is_rejected(self):
         self._apply_until(self.database, migration.STATION_RAW_VALUE_TEXT_MIGRATION_VERSION)
         with closing(sqlite3.connect(self.database)) as connection:
